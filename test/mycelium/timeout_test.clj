@@ -299,5 +299,42 @@
             {:cells {:start :c/explode}
              :edges {:start {:done :end, :timeout :end}}
              :dispatches {:start [[:done (constantly true)]]}
-             :timeouts {:start 5000}}
+            :timeouts {:start 5000}}
             {} {})))))
+
+(deftest timed-out-sync-handler-reports-detached-cancel-contract-test
+  (testing "Timed-out sync handlers request interruption but do not claim hard cancellation"
+    (let [side-effect (atom false)]
+      (make-cell :c/uninterruptible (fn [_ data]
+                                      (try
+                                        (Thread/sleep 500)
+                                        (catch InterruptedException _))
+                                      (Thread/sleep 120)
+                                      (reset! side-effect true)
+                                      (assoc data :late true)))
+      (make-cell :c/cancel-fallback)
+
+      (let [result (myc/run-workflow
+                     {:cells {:start :c/uninterruptible
+                              :fallback :c/cancel-fallback}
+                      :edges {:start {:done :end, :timeout :fallback}
+                              :fallback :end}
+                      :dispatches {:start [[:done (fn [d] (not (:mycelium/timeout d)))]]}
+                      :timeouts {:start 50}}
+                     {} {})
+            start-entry (first (filter #(= :start (:cell %))
+                                       (:mycelium/trace result)))
+            timeout-data (:data start-entry)]
+        (is (timed-out? result))
+        (is (true? (:c/cancel-fallback result)))
+        (is (true? (:timeout? start-entry)))
+        (is (= 50 (:mycelium/timeout-ms timeout-data)))
+        (is (true? (:mycelium/timeout-cancel-requested? timeout-data)))
+        (is (false? (:mycelium/timeout-hard-cancel? timeout-data)))
+        (is (true? (:mycelium/timeout-detached? timeout-data)))
+        (is (= :sync-detached (:mycelium/timeout-mode timeout-data)))
+        (is (nil? (:mycelium/timeout result))
+            "Timeout routing clears stale timeout flags from downstream data")
+        (Thread/sleep 250)
+        (is (true? @side-effect)
+            "A handler that ignores interruption may still run after timeout; trace does not claim hard cancellation")))))

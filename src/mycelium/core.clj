@@ -76,22 +76,33 @@
       :input-schema-raw     input-schema-raw
       :input-schema-compiled input-schema-compiled})))
 
+(defn- sanitize-explain-errors
+  [errors]
+  (mapv #(dissoc % :value) errors))
+
+(defn- input-validation-error
+  [input-schema-raw explanation]
+  {:schema input-schema-raw
+   :errors (sanitize-explain-errors (:errors explanation))
+   :data-redacted true})
+
 (defn- check-input-schema
   "Validates initial-data against a pre-compiled input schema.
    Returns nil if valid or no schema, error map on failure."
   [{:keys [input-schema-raw input-schema-compiled]} initial-data]
   (when input-schema-compiled
     (when-let [explanation (m/explain input-schema-compiled initial-data)]
-      {:schema input-schema-raw
-       :errors (:errors explanation)
-       :data   initial-data})))
+      (input-validation-error input-schema-raw explanation))))
 
 ;; --- Execution ---
 
 (defn- deref-if-promise
-  "Derefs a Promesa promise to a plain value; returns non-promises as-is."
+  "Derefs a Promesa promise or JVM Future to a plain value; returns other values as-is."
   [result]
-  (if (p/promise? result) @result result))
+  (if (or (p/promise? result)
+          (instance? java.util.concurrent.Future result))
+    @result
+    result))
 
 (defn- extract-result
   "Extracts the data map from an FSM run result.
@@ -102,6 +113,19 @@
     (:data result)
     result))
 
+(defn- run-fsm
+  [compiled-workflow resources initial-data]
+  (extract-result
+   (deref-if-promise
+    (fsm/run (:compiled-fsm compiled-workflow) resources {:data initial-data}))))
+
+(defn- assert-no-runtime-opts!
+  [fn-name opts]
+  (when (seq opts)
+    (throw (ex-info (str fn-name " does not accept per-run opts on a pre-compiled workflow. "
+                         "Pass compile-time options to pre-compile instead.")
+                    {:opts opts}))))
+
 (defn run-compiled
   "Runs a pre-compiled workflow. Zero compilation overhead per call.
    Use `pre-compile` to create the compiled workflow at startup.
@@ -109,26 +133,24 @@
   ([compiled-workflow resources initial-data]
    (if-let [input-error (check-input-schema compiled-workflow initial-data)]
      {:mycelium/input-error input-error}
-     (extract-result
-      (deref-if-promise
-       (fsm/run (:compiled-fsm compiled-workflow) resources {:data initial-data})))))
+     (run-fsm compiled-workflow resources initial-data)))
   ([compiled-workflow resources initial-data opts]
+   (assert-no-runtime-opts! "run-compiled" opts)
    (if-let [input-error (check-input-schema compiled-workflow initial-data)]
      {:mycelium/input-error input-error}
-     (extract-result
-      (deref-if-promise
-       (fsm/run (:compiled-fsm compiled-workflow) resources {:data initial-data}))))))
+     (run-fsm compiled-workflow resources initial-data))))
 
 (defn run-compiled-async
   "Like run-compiled but returns a future."
   ([compiled-workflow resources initial-data]
    (if-let [input-error (check-input-schema compiled-workflow initial-data)]
      (future {:mycelium/input-error input-error})
-     (fsm/run-async (:compiled-fsm compiled-workflow) resources {:data initial-data})))
+     (future (run-fsm compiled-workflow resources initial-data))))
   ([compiled-workflow resources initial-data opts]
+   (assert-no-runtime-opts! "run-compiled-async" opts)
    (if-let [input-error (check-input-schema compiled-workflow initial-data)]
      (future {:mycelium/input-error input-error})
-     (fsm/run-async (:compiled-fsm compiled-workflow) resources {:data initial-data}))))
+     (future (run-fsm compiled-workflow resources initial-data)))))
 
 (defn resume-compiled
   "Resumes a halted workflow from where it left off.

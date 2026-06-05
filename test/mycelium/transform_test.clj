@@ -295,6 +295,7 @@
     (let [xf {:fn identity :schema {:input [:map] :output [:map]}}
           m {:id :test/xf-manifest
              :cells {:start {:id     :xf/m-cell
+                              :doc    "Manifest passthrough transform test cell"
                               :schema {:input [:map [:x :int]]
                                        :output [:map [:y :int]]}}}
              :edges {:start {:done :end}}

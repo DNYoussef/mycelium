@@ -9,8 +9,8 @@
 
 ;; ===== validate-input: enriched error details =====
 
-(deftest validate-input-shows-actual-values-test
-  (testing "validate-input error includes actual value and type for each failing key"
+(deftest validate-input-shows-actual-types-test
+  (testing "validate-input error includes type diagnostics without echoing raw values"
     (defmethod cell/cell-spec :test/typed [_]
       {:id      :test/typed
        :handler (fn [_ data] data)
@@ -23,10 +23,10 @@
       (let [fk (:failed-keys error)]
         (is (map? fk))
         ;; :amount — got a double, expected int
-        (is (= 949.5 (get-in fk [:amount :value])))
+        (is (not (contains? (get fk :amount) :value)))
         (is (= "java.lang.Double" (get-in fk [:amount :type])))
         ;; :name — got an int, expected string
-        (is (= 42 (get-in fk [:name :value])))
+        (is (not (contains? (get fk :name) :value)))
         (is (= "java.lang.Long" (get-in fk [:name :type])))))))
 
 (deftest validate-input-shows-missing-keys-test
@@ -44,8 +44,8 @@
         (is (contains? fk :name))
         (is (nil? (get-in fk [:name :value])))))))
 
-(deftest validate-output-shows-actual-values-test
-  (testing "validate-output error includes actual value and type for each failing key"
+(deftest validate-output-shows-actual-types-test
+  (testing "validate-output error includes type diagnostics without echoing raw values"
     (defmethod cell/cell-spec :test/typed [_]
       {:id      :test/typed
        :handler (fn [_ data] data)
@@ -55,13 +55,13 @@
           error (schema/validate-output cell {:result "not-int"})]
       (is (some? error))
       (let [fk (:failed-keys error)]
-        (is (= "not-int" (get-in fk [:result :value])))
+        (is (not (contains? (get fk :result) :value)))
         (is (= "java.lang.String" (get-in fk [:result :type])))))))
 
 ;; ===== Error data excludes mycelium internal keys =====
 
-(deftest error-data-excludes-internal-keys-test
-  (testing "Error :data field excludes :mycelium/* keys to reduce noise"
+(deftest error-data-excludes-raw-payload-test
+  (testing "Error maps exclude raw payload data"
     (defmethod cell/cell-spec :test/typed [_]
       {:id      :test/typed
        :handler (fn [_ data] data)
@@ -74,11 +74,8 @@
                 :user-key "kept"}
           error (schema/validate-input cell data)]
       (is (some? error))
-      ;; :data should not contain :mycelium/* keys
-      (is (not (contains? (:data error) :mycelium/trace)))
-      (is (not (contains? (:data error) :mycelium/params)))
-      ;; but user keys are preserved
-      (is (= "kept" (get-in error [:data :user-key]))))))
+      ;; Schema errors should not carry raw user or internal payload values.
+      (is (not (contains? error :data))))))
 
 ;; ===== Post-interceptor includes cell-path =====
 
@@ -221,10 +218,11 @@
           schema-error (:mycelium/schema-error result)]
       ;; Should have cell-path showing :start ran before the failure
       (is (= [:start] (:cell-path schema-error)))
-      ;; Should have failed-keys with actual value
-      (is (= 42.5 (get-in schema-error [:failed-keys :count :value])))
-      ;; :data should not contain :mycelium/trace
-      (is (not (contains? (:data schema-error) :mycelium/trace))))))
+      ;; Failed keys should identify the type without echoing raw data values.
+      (is (= "java.lang.Double" (get-in schema-error [:failed-keys :count :type])))
+      (is (not (contains? (get-in schema-error [:failed-keys :count]) :value)))
+      ;; Schema errors should not carry raw data payloads.
+      (is (not (contains? schema-error :data))))))
 
 (deftest workflow-error-message-includes-cell-name-and-keys-test
   (testing "workflow-error :message includes cell-name and specific failing keys"

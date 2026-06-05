@@ -29,6 +29,22 @@
                            [:failure (fn [data] (not (:y data)))]]
                 :process [[:done (constantly true)]]}})
 
+(defn- temp-dir
+  [prefix]
+  (let [dir (java.io.File/createTempFile prefix "")]
+    (.delete dir)
+    (.mkdir dir)
+    dir))
+
+(defn- simple-loadable-manifest
+  [id]
+  {:id id
+   :cells {:start {:id :test/loadable-cell
+                   :doc "Loadable manifest scope test cell"
+                   :schema {:input [:map] :output [:map]}
+                   :on-error nil}}
+   :edges {:start :end}})
+
 ;; ===== 1. Valid manifest passes validation =====
 
 (deftest valid-manifest-passes-test
@@ -509,3 +525,48 @@
           wf-def   (manifest/manifest->workflow validated)
           result   (myc/run-workflow wf-def {} {:x 21})]
       (is (= "val=42" (:result result))))))
+
+(deftest load-manifest-refuses-dispatches-by-default-test
+  (testing "EDN-loaded dispatch predicates are treated as an explicit trust boundary"
+    (let [file (java.io.File/createTempFile "mycelium-dispatch" ".edn")
+          manifest-str (pr-str
+                         {:id :test/untrusted
+                          :cells {:start {:id :test/untrusted-cell
+                                           :doc "Untrusted dispatch test"
+                                           :schema {:input [:map] :output [:map]}
+                                           :on-error nil}}
+                          :edges {:start {:done :end}}
+                          :dispatches {:start [[:done '(fn [_] true)]]}})]
+      (try
+        (spit file manifest-str)
+        (is (thrown-with-msg? Exception #"Refusing to load EDN manifest with :dispatches"
+              (manifest/load-manifest (.getPath file)
+                                      {:root-dir (.getParent file)})))
+        (finally
+          (.delete file))))))
+
+(deftest load-manifest-allows-file-inside-configured-root-test
+  (testing "load-manifest accepts a manifest inside the configured root"
+    (let [root (temp-dir "mycelium-manifest-root")
+          file (java.io.File. root "workflow.edn")]
+      (try
+        (spit file (pr-str (simple-loadable-manifest :test/scoped-load)))
+        (let [loaded (manifest/load-manifest (.getPath file)
+                                             {:root-dir (.getPath root)})]
+          (is (= :test/scoped-load (:id loaded))))
+        (finally
+          (.delete file)
+          (.delete root))))))
+
+(deftest load-manifest-rejects-path-outside-configured-root-test
+  (testing "load-manifest rejects traversal or absolute paths outside root"
+    (let [root (temp-dir "mycelium-manifest-root")
+          outside (java.io.File/createTempFile "mycelium-escape" ".edn")]
+      (try
+        (spit outside (pr-str (simple-loadable-manifest :test/outside-root)))
+        (is (thrown-with-msg? Exception #"escapes configured root"
+              (manifest/load-manifest (.getPath outside)
+                                      {:root-dir (.getPath root)})))
+        (finally
+          (.delete outside)
+          (.delete root))))))

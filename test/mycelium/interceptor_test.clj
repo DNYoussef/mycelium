@@ -239,6 +239,7 @@
   (testing "Manifest with :interceptors passes validation and through to workflow"
     (let [m {:id :test/intc-manifest
              :cells {:start {:id     :intc/m-cell
+                              :doc    "Manifest passthrough interceptor test cell"
                               :schema {:input [:map [:x :int]]
                                        :output [:map [:y :int]]}}}
              :edges {:start {:done :end}}

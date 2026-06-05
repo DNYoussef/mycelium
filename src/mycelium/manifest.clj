@@ -1,6 +1,7 @@
 (ns mycelium.manifest
   "Manifest loading, validation, cell-brief generation, and workflow construction."
   (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
             [malli.core :as m]
@@ -8,7 +9,8 @@
             [mycelium.cell :as cell]
             [mycelium.fragment :as fragment]
             [mycelium.schema :as schema]
-            [mycelium.validation :as v]))
+            [mycelium.validation :as v])
+  (:import [java.nio.file LinkOption]))
 
 ;; ===== Cell definition validation =====
 
@@ -16,6 +18,13 @@
   "Validates a single cell definition within a manifest."
   [cell-name cell-def]
   (v/validate-cell-def! cell-name cell-def "Cell"))
+
+(defn- validate-stub-doc!
+  [cell-name cell-def]
+  (when-not (and (string? (:doc cell-def)) (seq (:doc cell-def)))
+    (throw (ex-info (str "Cell " cell-name " missing :doc - provide a non-empty string "
+                         "before registering a manifest stub")
+                    {:cell-name cell-name}))))
 
 (defn- resolve-inherit-schemas
   "Resolves :schema :inherit in cell definitions by looking up schemas from cell registry."
@@ -210,16 +219,48 @@
 
 ;; ===== Manifest loading =====
 
+(defn- assert-loadable-dispatches!
+  [manifest {:keys [allow-unsafe-dispatches?]}]
+  (when (and (:dispatches manifest) (not allow-unsafe-dispatches?))
+    (throw (ex-info (str "Refusing to load EDN manifest with :dispatches by default. "
+                         "Dispatch predicates are executable trust-boundary code; "
+                         "use programmatic manifests or pass {:allow-unsafe-dispatches? true} "
+                         "only for trusted local files.")
+                    {:manifest-id (:id manifest)
+                     :dispatch-cells (keys (:dispatches manifest))}))))
+
+(defn- real-path
+  [path]
+  (.toRealPath (.toPath (io/file path)) (make-array LinkOption 0)))
+
+(defn- resolve-load-path
+  [path {:keys [root-dir trusted?]}]
+  (let [manifest-path (real-path path)]
+    (if trusted?
+      manifest-path
+      (let [root-path (real-path (or root-dir "."))]
+        (when-not (.startsWith manifest-path root-path)
+          (throw (ex-info "Manifest path escapes configured root"
+                          {:path (str manifest-path)
+                           :root (str root-path)})))
+        manifest-path))))
+
 (defn load-manifest
   "Loads and validates a manifest from an EDN file path.
-   If the manifest contains :fragments, expands them before validation."
-  [path]
-  (let [content (slurp path)
-        manifest (edn/read-string content)
-        expanded (if (:fragments manifest)
-                   (expand-fragments manifest)
-                   manifest)]
-    (validate-manifest expanded)))
+   If the manifest contains :fragments, expands them before validation.
+
+   EDN-loaded :dispatches are refused by default because dispatch predicates are
+   executable trust-boundary code. Programmatic manifests may still use function
+   predicates with validate-manifest / manifest->workflow."
+  ([path] (load-manifest path {}))
+  ([path opts]
+   (let [content (slurp (str (resolve-load-path path opts)))
+         manifest (edn/read-string content)
+         expanded (if (:fragments manifest)
+                    (expand-fragments manifest)
+                    manifest)
+         _ (assert-loadable-dispatches! expanded opts)]
+     (validate-manifest expanded opts))))
 
 ;; ===== Cell brief generation =====
 
@@ -323,7 +364,8 @@
                                  (if (cell/get-cell id)
                                    (cell/set-cell-meta! id {:schema   schema
                                                             :requires (or requires [])})
-                                   (let [stub {:id      id
+                                   (let [_ (validate-stub-doc! cell-name cell-def)
+                                         stub {:id      id
                                                :handler (fn [_ data] data)
                                                :schema  schema
                                                :requires (or requires [])

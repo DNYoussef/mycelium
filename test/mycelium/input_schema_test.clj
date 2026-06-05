@@ -26,12 +26,14 @@
                    :dispatches {:start [[:done (constantly true)]]}
                    :input-schema [:map [:x :int] [:extra :string]]}
                   {}
-                  {:x 42})] ;; missing :extra
+                  {:x 42 :secret "SECRET_SHOULD_NOT_ECHO"})] ;; missing :extra
       (is (map? (:mycelium/input-error result)))
       (is (= [:map [:x :int] [:extra :string]]
              (get-in result [:mycelium/input-error :schema])))
       (is (some? (get-in result [:mycelium/input-error :errors])))
-      (is (= {:x 42} (get-in result [:mycelium/input-error :data]))))))
+      (is (not (contains? (:mycelium/input-error result) :data)))
+      (is (true? (get-in result [:mycelium/input-error :data-redacted])))
+      (is (not (re-find #"SECRET_SHOULD_NOT_ECHO" (pr-str (:mycelium/input-error result))))))))
 
 ;; ===== 2. Workflow with :input-schema accepts valid data =====
 
@@ -76,10 +78,10 @@
            {}
            {:x 42})))))
 
-;; ===== 5. Error map contains :schema, :errors, :data =====
+;; ===== 5. Error map contains schema/errors metadata without raw input data =====
 
 (deftest input-error-map-structure-test
-  (testing "Error map contains :schema, :errors, and :data"
+  (testing "Error map contains :schema and :errors, but redacts raw input data"
     (register-adder!)
     (let [result (mycelium/run-workflow
                   {:cells {:start :input-schema/adder}
@@ -90,7 +92,8 @@
                   {:x 42})]
       (is (contains? (:mycelium/input-error result) :schema))
       (is (contains? (:mycelium/input-error result) :errors))
-      (is (contains? (:mycelium/input-error result) :data)))))
+      (is (true? (:data-redacted (:mycelium/input-error result))))
+      (is (not (contains? (:mycelium/input-error result) :data))))))
 
 ;; ===== 6. run-workflow-async also validates input schema =====
 

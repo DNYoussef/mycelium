@@ -288,8 +288,25 @@
                                   :duration-ms dur-ms
                                   :status   :error})))))
             outcomes (if (= strategy :parallel)
-                       (let [futures (mapv #(future (run-member %)) member-cells)]
-                         (mapv deref futures))
+                       (let [futures (mapv (fn [member]
+                                             {:member member
+                                              :started-ns (System/nanoTime)
+                                              :future (future (run-member member))})
+                                           member-cells)]
+                         (mapv (fn [{:keys [member started-ns future]}]
+                                 (let [outcome (deref future timeout-ms ::timed-out)]
+                                   (if (= outcome ::timed-out)
+                                     (do
+                                       (future-cancel future)
+                                       {:name        (:name member)
+                                        :cell-id     (:id (:cell member))
+                                        :error       (str "Join member timed out after "
+                                                          timeout-ms "ms")
+                                        :duration-ms (/ (- (System/nanoTime) started-ns) 1e6)
+                                        :timeout?    true
+                                        :status      :error})
+                                     outcome)))
+                               futures))
                        ;; Sequential
                        (mapv run-member member-cells))
             errors  (filterv #(= :error (:status %)) outcomes)
@@ -463,9 +480,12 @@
                                  schema (get-in cell [:schema :input])]
                              (get-map-keys schema)))
          errors (atom [])
+         seen-states (atom #{})
          visit  (fn visit [cell-name available-keys visited]
                   (when-not (or (contains? visited cell-name)
-                                (contains? #{:end :error :halt} cell-name))
+                                (contains? #{:end :error :halt} cell-name)
+                                (contains? @seen-states [cell-name available-keys]))
+                    (swap! seen-states conj [cell-name available-keys])
                     (if-let [join-def (get joins-map cell-name)]
                       ;; This is a join node — validate member inputs and accumulate union of outputs
                       (let [member-names (:cells join-def)]
@@ -639,7 +659,8 @@
 (defn- wrap-handler-with-timeout
   "Wraps a cell handler to enforce a graph-level timeout.
    On timeout, returns the original input data with :mycelium/timeout true.
-   Works for both sync and async handlers."
+   Sync handler cancellation is cooperative only: the runtime requests
+   interruption, but JVM code that ignores interruption may keep running."
   [handler timeout-ms async?]
   (if async?
     ;; Async: deliver to promise, deref with timeout
@@ -650,7 +671,11 @@
                  (fn [error] (deliver p {:error error})))
         (let [v (deref p timeout-ms ::timed-out)]
           (if (= v ::timed-out)
-            (assoc data :mycelium/timeout true)
+            (assoc data
+                   :mycelium/timeout true
+                   :mycelium/timeout-ms timeout-ms
+                   :mycelium/timeout-hard-cancel? false
+                   :mycelium/timeout-mode :async-callback)
             (if (:error v)
               (throw (if (instance? Throwable (:error v))
                        (:error v)
@@ -658,10 +683,17 @@
               (:ok v))))))
     ;; Sync: run in future, deref with timeout
     (fn [resources data]
-      (let [f (future (handler resources data))
-            v (deref f timeout-ms ::timed-out)]
+        (let [f (future (handler resources data))
+              v (deref f timeout-ms ::timed-out)]
         (if (= v ::timed-out)
-          (assoc data :mycelium/timeout true)
+          (let [cancel-requested? (future-cancel f)]
+            (assoc data
+                   :mycelium/timeout true
+                   :mycelium/timeout-ms timeout-ms
+                   :mycelium/timeout-cancel-requested? (boolean cancel-requested?)
+                   :mycelium/timeout-hard-cancel? false
+                   :mycelium/timeout-detached? true
+                   :mycelium/timeout-mode :sync-detached))
           v)))))
 
 (defn- apply-graph-timeouts

@@ -534,15 +534,14 @@ Schema violations redirect to the error state with diagnostics attached at `:myc
 {:cell-id     :order/compute-tax
  :phase       :input
  :errors      {:amount ["should be an integer"]}
- :failed-keys {:amount {:value 42.5, :type "java.lang.Double",
+ :failed-keys {:amount {:type "java.lang.Double",
                          :message "should be an integer"}}
- :cell-path   [:validate :expand-items :apply-promotions]
- :data        {:amount 42.5, :order-id "ORD-1"}}
+ :cell-path   [:validate :expand-items :apply-promotions]}
 ```
 
-- **`:failed-keys`** shows the actual value, its type, and the error for each failing key
+- **`:failed-keys`** shows the Java type and validation error for each failing key without echoing raw values
 - **`:cell-path`** lists which cells ran before the failure
-- **`:data`** excludes internal `:mycelium/*` keys to reduce noise
+- Schema errors omit raw `:data` payloads to avoid leaking user input or internal workflow state
 
 ### Schema Coercion
 

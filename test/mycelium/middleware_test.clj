@@ -110,6 +110,64 @@
           resp     (handler {:uri "/test"})]
       (is (= 400 (:status resp))))))
 
+(deftest workflow-handler-input-error-redacts-user-data-test
+  (testing "workflow-handler does not echo invalid raw input into HTTP 400 bodies"
+    (let [secret   "SECRET_SHOULD_NOT_ECHO"
+          compiled (assoc (setup-simple-workflow)
+                     :input-schema-raw [:map [:required-key :string]]
+                     :input-schema-compiled (malli.core/schema [:map [:required-key :string]]))
+          handler  (mw/workflow-handler compiled
+                     {:resources {}
+                      :input-fn (fn [_] {:attacker-input secret})})
+          resp     (handler {:uri "/test"})]
+      (is (= 400 (:status resp)))
+      (is (= "Input validation failed" (:body resp)))
+      (is (not (re-find (re-pattern secret) (pr-str resp)))))))
+
+(deftest workflow-handler-rejects-oversized-request-before-input-fn-test
+  (testing "workflow-handler enforces a request-size bound before input extraction"
+    (let [input-called? (atom false)
+          compiled      (setup-simple-workflow)
+          handler       (mw/workflow-handler compiled
+                          {:resources {}
+                           :max-input-bytes 10
+                           :input-fn (fn [_]
+                                       (reset! input-called? true)
+                                       {:message "should not run"})})
+          resp          (handler {:uri "/test"
+                                  :headers {"content-length" "11"}})]
+      (is (= 413 (:status resp)))
+      (is (= "Request entity too large" (:body resp)))
+      (is (false? @input-called?)))))
+
+(deftest workflow-handler-rejects-unsized-streaming-body-test
+  (testing "workflow-handler fails closed when a streaming request body has no size"
+    (let [input-called? (atom false)
+          compiled      (setup-simple-workflow)
+          handler       (mw/workflow-handler compiled
+                          {:resources {}
+                           :max-input-bytes 10
+                           :input-fn (fn [_]
+                                       (reset! input-called? true)
+                                       {:message "should not run"})})
+          resp          (handler {:uri "/test"
+                                  :body (java.io.ByteArrayInputStream.
+                                         (.getBytes "small" "UTF-8"))})]
+      (is (= 413 (:status resp)))
+      (is (false? @input-called?)))))
+
+(deftest workflow-handler-allows-boundary-sized-request-test
+  (testing "workflow-handler allows requests at the configured size boundary"
+    (let [compiled (setup-simple-workflow)
+          handler  (mw/workflow-handler compiled
+                     {:resources {}
+                      :max-input-bytes 10
+                      :input-fn (fn [_] {:message "ok"})})
+          resp     (handler {:uri "/test"
+                             :headers {"content-length" "10"}})]
+      (is (= 200 (:status resp)))
+      (is (= "<h1>ok</h1>" (:body resp))))))
+
 ;; ===== 7. wrap-workflow middleware =====
 
 (deftest wrap-workflow-test

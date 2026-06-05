@@ -36,6 +36,13 @@
   []
   (str (java.util.UUID/randomUUID)))
 
+(defn- throw-on-workflow-error!
+  [result]
+  (when-let [error (myc/workflow-error result)]
+    (throw (ex-info "Workflow returned an error result; not persisting as a successful run"
+                    {:error error
+                     :result result}))))
+
 (defn run-with-store
   "Runs a pre-compiled workflow. If it halts, persists state to store and returns
    {:mycelium/session-id id, :mycelium/halt halt-context, ...visible-data}.
@@ -45,6 +52,7 @@
    (run-with-store compiled-workflow resources initial-data store {}))
   ([compiled-workflow resources initial-data store opts]
    (let [result (myc/run-compiled compiled-workflow resources initial-data)]
+     (throw-on-workflow-error! result)
      (if (:mycelium/resume result)
        ;; Halted — persist and return session reference
        (let [session-id (or (:session-id opts) (new-session-id))]

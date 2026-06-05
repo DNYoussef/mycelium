@@ -116,8 +116,7 @@
     (into {}
           (map (fn [[k msgs]]
                  (let [v (get data k)]
-                   [k {:value   v
-                       :type    (when (some? v) (.getName (class v)))
+                   [k {:type    (when (some? v) (.getName (class v)))
                        :message (first msgs)}])))
           humanized)))
 
@@ -151,8 +150,7 @@
     (cond-> {:cell-id     cell-id
              :phase       phase
              :message     message
-             :errors      humanized
-             :data        (strip-mycelium-keys data)}
+             :errors      humanized}
       failed-keys (assoc :failed-keys failed-keys)
       key-diff    (assoc :key-diff key-diff))))
 
@@ -269,8 +267,7 @@
                {:error {:cell-id (:id cell)
                         :phase   :output
                         :message msg
-                        :errors  msg
-                        :data    (strip-mycelium-keys data)}}))))
+                        :errors  msg}}))))
 
        :else
        (let [coerced (m/decode output data number-coercion-transformer)]
@@ -488,7 +485,15 @@
                  (-> fsm-state
                      (assoc :data data)
                      (update-in [:data :mycelium/trace] (fnil conj []) trace-entry)
-                     (update :data dissoc :mycelium/join-traces :mycelium/params :mycelium/timeout))))
+                     (update :data dissoc
+                             :mycelium/join-traces
+                             :mycelium/params
+                             :mycelium/timeout
+                             :mycelium/timeout-ms
+                             :mycelium/timeout-cancel-requested?
+                             :mycelium/timeout-hard-cancel?
+                             :mycelium/timeout-detached?
+                             :mycelium/timeout-mode))))
              fsm-state)))))))
 
 (defn wrap-async-callback

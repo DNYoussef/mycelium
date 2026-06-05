@@ -999,10 +999,10 @@ Disable key propagation when you need full control:
     (println message)
 
     ;; Inspect each failing key
-    (doseq [[k {:keys [value type message]}] failed-keys]
-      (println "  " k "=" value "(" type ")" "-" message))
-    ;; :amount = 949.5 (java.lang.Double) - should be an integer
-    ;; :name = nil (nil) - missing required key
+    (doseq [[k {:keys [type message]}] failed-keys]
+      (println "  " k "(" type ")" "-" message))
+    ;; :amount (java.lang.Double) - should be an integer
+    ;; :name (nil) - missing required key
 
     ;; See execution path leading to failure
     (println "Path:" cell-path)))
@@ -1012,7 +1012,7 @@ Disable key propagation when you need full control:
 The error map includes:
 - `:cell-name` — workflow cell name (e.g., `:step-b`)
 - `:cell-id` — cell spec ID (e.g., `:app/step-b`)
-- `:failed-keys` — per-key diagnostics with actual value, Java type, and Malli message
+- `:failed-keys` — per-key diagnostics with Java type and Malli message, without raw values
 - `:cell-path` — cells that ran successfully before the failure
 - `:message` — human-readable summary with cell name and failing keys
 

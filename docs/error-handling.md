@@ -9,7 +9,7 @@ Mycelium has six error categories, each stored as a namespaced key on the data m
 | Key | When Set | Structure |
 |-----|----------|-----------|
 | `:mycelium/input-error` | Initial data fails `:input-schema` validation | `{:errors ..., :data ...}` |
-| `:mycelium/schema-error` | Cell input/output fails Malli schema | `{:cell-id, :cell-name, :phase, :message, :failed-keys, :cell-path, :errors, :data}` |
+| `:mycelium/schema-error` | Cell input/output fails Malli schema | `{:cell-id, :cell-name, :phase, :message, :failed-keys, :cell-path, :errors}` |
 | `:mycelium/error` | Cell handler throws (caught by error group) | `{:cell :cell-name, :message "..."}` |
 | `:mycelium/resilience-error` | Resilience policy triggers | `{:type :timeout\|:circuit-open\|:bulkhead-full\|:rate-limited, :cell, :message}` |
 | `:mycelium/join-error` | One or more join members fail | Seq of `{:cell-id, :cell, :message, ...}` |
@@ -64,18 +64,15 @@ Schema errors are the most detailed. When a cell's input or output fails Malli v
  :message     "Schema input validation failed at payment (:app/process-payment)
    Missing key(s): #{:currency}
    Extra key(s): #{:curr}"
- :failed-keys {:amount   {:value "not-a-number"
-                           :type  "java.lang.String"
+ :failed-keys {:amount   {:type  "java.lang.String"
                            :message "should be a double"}
-                :currency {:value nil
-                           :type  nil
+                :currency {:type  nil
                            :message "missing required key"}}
  :key-diff    {:missing #{:currency}   ;; expected by schema but not in data
                :extra   #{:curr}}      ;; in data but not in schema (possible typo)
  :cell-path   [:validate :lookup]   ;; cells that ran before this one
  :errors      {:amount ["should be a double"]
-               :currency ["missing required key"]}
- :data        {:user-id "alice"}}   ;; clean data (no :mycelium/* keys)
+               :currency ["missing required key"]}}
 ```
 
 ### Key-Diff Suggestions
@@ -92,17 +89,17 @@ The `:key-diff` field helps identify typos and misnamed keys. When a schema expe
 
 ### Diagnosing Schema Failures
 
-The `:failed-keys` map gives you per-key diagnostics — the actual value, its Java type, and what Malli expected:
+The `:failed-keys` map gives you per-key diagnostics: Java type and what Malli expected. It does not echo raw data values.
 
 ```clojure
 (when-let [{:keys [message failed-keys cell-path]} (myc/workflow-error result)]
   (println message)
   ;; "Schema input validation failed at payment (:app/process-payment) — failing keys: (:amount :currency)"
 
-  (doseq [[k {:keys [value type message]}] failed-keys]
-    (println "  " k "=" (pr-str value) "(" type ")" "-" message))
-  ;; :amount = "not-a-number" (java.lang.String) - should be a double
-  ;; :currency = nil (nil) - missing required key
+  (doseq [[k {:keys [type message]}] failed-keys]
+    (println "  " k "(" type ")" "-" message))
+  ;; :amount (java.lang.String) - should be a double
+  ;; :currency (nil) - missing required key
 
   (println "Execution path:" cell-path))
   ;; Execution path: [:validate :lookup]
