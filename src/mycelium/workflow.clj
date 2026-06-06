@@ -7,6 +7,7 @@
             [mycelium.schema :as schema]
             [mycelium.schema-utils :as schema-utils]
             [mycelium.validation :as v]
+            [mycelium.workflow.compiler :as compiler]
             [maestro.core :as fsm]))
 
 ;; ===== Cell reference normalization =====
@@ -1037,294 +1038,30 @@
     {:input {} :output {}}
     transforms))
 
-;; ===== Workflow-level interceptor matching =====
-
-(defn- glob-match?
-  "Simple glob matching: supports * as a wildcard for a single path segment.
-   E.g., \"ui/*\" matches \"ui/render-dashboard\" but not \"ui/sub/thing\"."
-  [pattern s]
-  (let [regex-str (-> pattern
-                      (clojure.string/replace "." "\\.")
-                      (clojure.string/replace "*" "[^/]*"))
-        regex (re-pattern (str "^" regex-str "$"))]
-    (some? (re-matches regex s))))
-
-(defn- match-scope
-  "Checks if a cell matches an interceptor scope.
-   scope can be:
-     :all — matches everything
-     {:id-match \"ui/*\"} — cell :id matches glob
-     {:cells [:x :y]} — cell name is in the list"
-  [scope cell-name cell-id]
-  (cond
-    (= scope :all)
-    true
-
-    (and (map? scope) (:id-match scope))
-    (glob-match? (:id-match scope) (str (namespace cell-id) "/" (name cell-id)))
-
-    (and (map? scope) (:cells scope))
-    (contains? (set (:cells scope)) cell-name)
-
-    :else false))
-
-(def ^:private preserved-mycelium-keys
-  "Mycelium keys that survive key propagation (stripped from input, re-attached after merge)."
-  #{:mycelium/warnings})
-
-(defn- wrap-handler-with-propagation
-  "Wraps a cell handler so that input keys automatically propagate to output.
-   Output = (merge (strip-mycelium-keys input) (handler resources input)).
-   Handler output takes precedence over input keys.
-   Handles both sync (2-arity) and async (4-arity) handlers."
-  [handler]
-  (fn
-    ([resources data]
-     (let [result (handler resources data)]
-       (merge (schema-utils/strip-mycelium-keys data preserved-mycelium-keys) result)))
-    ([resources data callback error-callback]
-     (handler resources data
-              (fn [result]
-                (callback (merge (schema-utils/strip-mycelium-keys data preserved-mycelium-keys) result)))
-              error-callback))))
-
-(defn- wrap-handler-with-params
-  "Wraps a cell handler to inject :mycelium/params into data before invocation.
-   Handles both sync (2-arity) and async (4-arity) handlers."
-  [handler params]
-  (fn
-    ([resources data]
-     (handler resources (assoc data :mycelium/params params)))
-    ([resources data callback error-callback]
-     (handler resources (assoc data :mycelium/params params) callback error-callback))))
-
-(defn- apply-interceptor-fns [data fns]
-  (reduce #(%2 %1) data fns))
-
-(defn- wrap-handler-with-interceptors
-  "Wraps a cell handler with matching workflow-level interceptors.
-   Handles both sync (2-arity) and async (4-arity) handlers.
-   Interceptors apply in declaration order: first pre runs first, first post runs first."
-  [handler matching-interceptors]
-  (if (empty? matching-interceptors)
-    handler
-    (let [pres  (seq (keep :pre matching-interceptors))
-          posts (seq (keep :post matching-interceptors))]
-      (fn
-        ;; Sync: (fn [resources data] -> data)
-        ([resources data]
-         (let [data'   (if pres (apply-interceptor-fns data pres) data)
-               result  (handler resources data')
-               result' (if posts (apply-interceptor-fns result posts) result)]
-           result'))
-        ;; Async: (fn [resources data callback error-callback])
-        ([resources data callback error-callback]
-         (let [data' (if pres (apply-interceptor-fns data pres) data)]
-           (handler resources data'
-                    (fn [result]
-                      (callback (if posts (apply-interceptor-fns result posts) result)))
-                    error-callback)))))))
-
-(defn- apply-workflow-interceptors
-  "For each cell, finds matching interceptors and wraps the handler.
-   cells-map: {cell-name -> cell-id}
-   interceptors: [{:id :scope :pre :post}]
-   Returns updated state->cell map with wrapped handlers."
-  [state->cell cells-map interceptors]
-  (if (empty? interceptors)
-    state->cell
-    (reduce (fn [acc [state-id cell]]
-              (let [cell-name (some (fn [[cname _]]
-                                     (when (= (resolve-state-id cname) state-id)
-                                       cname))
-                                   cells-map)
-                    cell-id   (:id cell)
-                    matching  (filterv #(match-scope (:scope %) cell-name cell-id) interceptors)]
-                (if (seq matching)
-                  (assoc acc state-id
-                         (update cell :handler wrap-handler-with-interceptors matching))
-                  acc)))
-            state->cell
-            state->cell)))
-
 ;; ===== Compilation =====
 
-(defn- build-edge-targets
-  "Builds a reverse map from edge definitions for the post-interceptor.
-   Returns {resolved-state-id → {resolved-target-state-id → transition-label}}.
-   Used to infer which transition was taken from the dispatch target."
-  [edges]
-  (into {}
-    (keep (fn [[cell-name edge-def]]
-            (when (map? edge-def)
-              [(resolve-state-id cell-name)
-               (into {}
-                 (map (fn [[label target]]
-                        [(resolve-state-id target) label]))
-                 edge-def)])))
-    edges))
+(defn- compiler-deps []
+  {:expand-pipeline expand-pipeline
+   :validate-workflow validate-workflow
+   :expand-error-group-edges expand-error-group-edges
+   :inject-error-group-dispatches inject-error-group-dispatches
+   :cells->ids cells->ids
+   :cells->params cells->params
+   :inject-timeout-dispatches inject-timeout-dispatches
+   :inject-default-dispatches inject-default-dispatches
+   :compute-join-dispatches compute-join-dispatches
+   :merge-default-dispatches merge-default-dispatches
+   :build-join-handler build-join-handler
+   :build-join-input-schema build-join-input-schema
+   :apply-graph-timeouts apply-graph-timeouts
+   :apply-error-group-wrapping apply-error-group-wrapping
+   :build-transform-maps build-transform-maps
+   :resolve-state-id resolve-state-id
+   :compile-edges compile-edges})
 
 (defn compile-workflow
   "Compiles a workflow definition into a Maestro FSM.
    Returns the compiled (ready-to-run) FSM."
   ([workflow] (compile-workflow workflow {}))
   ([raw-workflow opts]
-   (let [{:keys [cells edges dispatches joins] :as workflow} (expand-pipeline raw-workflow)]
-     ;; Validate
-     (validate-workflow workflow)
-     (let [;; Expand error groups (edges + dispatches) before other processing
-           error-groups (or (:error-groups workflow) {})
-           edges        (if (seq error-groups)
-                          (expand-error-group-edges edges error-groups)
-                          edges)
-           dispatches   (if (seq error-groups)
-                          (inject-error-group-dispatches dispatches error-groups edges)
-                          dispatches)
-           ;; Normalize cells to {name → cell-id} for compilation
-           cell-ids (cells->ids cells)
-           cell-params (cells->params cells)
-           joins-map (or joins {})
-         ;; Determine which cells are consumed by joins
-         join-members (set (mapcat :cells (vals joins-map)))
-         ;; Merge timeout, default, and join dispatches
-         timeouts-map       (or (:timeouts workflow) {})
-         with-timeouts      (inject-timeout-dispatches dispatches timeouts-map edges)
-         with-defaults      (inject-default-dispatches with-timeouts edges)
-         join-dispatches    (compute-join-dispatches joins-map edges)
-         effective-dispatches (merge (merge-default-dispatches with-defaults edges cell-ids)
-                                     join-dispatches)
-         ;; Build state->cell map for non-join-member cells
-         state->cell (into {}
-                           (keep (fn [[cell-name cell-id]]
-                                   (when-not (contains? join-members cell-name)
-                                     [(resolve-state-id cell-name)
-                                      (cell/get-cell! cell-id)])))
-                           cell-ids)
-         ;; Build synthetic join cell specs for state->cell
-         join-cell-specs (into {}
-                               (map (fn [[join-name join-def]]
-                                      (let [handler   (build-join-handler join-name join-def cell-ids)
-                                            in-schema (build-join-input-schema join-def cell-ids)]
-                                        [(resolve-state-id join-name)
-                                         {:id       (keyword "mycelium.join" (name join-name))
-                                          :handler  handler
-                                          :schema   {:input  in-schema
-                                                     :output :map}
-                                          :default-dispatches schema-utils/join-default-dispatches}])))
-                               joins-map)
-         state->cell (merge state->cell join-cell-specs)
-         ;; Pre-compile all Malli schemas so interceptors use compiled objects
-         state->cell (schema/pre-compile-schemas state->cell)
-         ;; Apply params wrapping for parameterized cells
-         state->cell (reduce (fn [acc [cell-name params]]
-                               (let [state-id (resolve-state-id cell-name)]
-                                 (if-let [cell (get acc state-id)]
-                                   (assoc acc state-id
-                                          (update cell :handler wrap-handler-with-params params))
-                                   acc)))
-                             state->cell
-                             cell-params)
-         ;; Apply resilience policies
-         resilience-map (:resilience workflow)
-         state->cell (if (seq resilience-map)
-                       (reduce (fn [acc [cell-name policies]]
-                                 (let [state-id (resolve-state-id cell-name)]
-                                   (if-let [cell (get acc state-id)]
-                                     (assoc acc state-id
-                                            (update cell :handler
-                                                    resilience/wrap-handler cell-name policies
-                                                    {:async? (:async? cell)}))
-                                     acc)))
-                               state->cell
-                               resilience-map)
-                       state->cell)
-         ;; Apply graph-level timeouts (wraps handlers with timeout logic)
-         state->cell (apply-graph-timeouts state->cell timeouts-map)
-         ;; Apply error group wrapping (try/catch → :mycelium/error)
-         state->cell (apply-error-group-wrapping state->cell error-groups)
-         ;; Apply workflow-level interceptors (wraps cell handlers)
-         wf-interceptors (:interceptors workflow)
-         state->cell (apply-workflow-interceptors state->cell cell-ids wf-interceptors)
-         ;; Apply key propagation wrapping (merge input → output)
-         ;; Enabled by default — aligns runtime with schema chain validator's
-         ;; key accumulation assumption. Disable with :propagate-keys? false.
-         state->cell (if (not (false? (:propagate-keys? opts)))
-                       (into {} (map (fn [[state-id cell]]
-                                       [state-id (update cell :handler wrap-handler-with-propagation)]))
-                             state->cell)
-                       state->cell)
-         ;; Build state->edge-targets for post-interceptor transition lookup
-         state->edge-targets (build-edge-targets edges)
-         ;; Build state->names for human-readable trace entries
-         state->names (merge
-                       (into {}
-                             (map (fn [[cell-name _]]
-                                    [(resolve-state-id cell-name) cell-name]))
-                             cell-ids)
-                       (into {}
-                             (map (fn [[join-name _]]
-                                    [(resolve-state-id join-name) join-name]))
-                             joins-map))
-         ;; Build Maestro FSM states — non-join-member cells only
-         fsm-cell-states (into {}
-                               (keep (fn [[cell-name cell-id]]
-                                       (when-not (contains? join-members cell-name)
-                                         (let [state-id  (resolve-state-id cell-name)
-                                               cell      (get state->cell state-id)
-                                               edge-def  (get edges cell-name)
-                                               dispatch-vec (get effective-dispatches cell-name)]
-                                           [state-id
-                                            (merge
-                                             {:handler    (:handler cell)
-                                              :dispatches (compile-edges edge-def dispatch-vec)}
-                                             (when (:async? cell)
-                                               {:async? true}))]))))
-                               cell-ids)
-         ;; Build FSM states for joins (use interceptor-wrapped handlers from state->cell)
-         fsm-join-states (into {}
-                               (map (fn [[join-name _join-def]]
-                                      (let [state-id     (resolve-state-id join-name)
-                                            join-cell    (get state->cell state-id)
-                                            edge-def     (get edges join-name)
-                                            dispatch-vec (get effective-dispatches join-name)]
-                                        [state-id
-                                         {:handler    (:handler join-cell)
-                                          :dispatches (compile-edges edge-def dispatch-vec)}])))
-                               joins-map)
-         fsm-states (merge fsm-cell-states fsm-join-states)
-         ;; Build transform maps from :transforms
-         transform-maps (when-let [transforms (:transforms workflow)]
-                          (build-transform-maps transforms edges))
-         ;; Build interceptors — compose custom pre/post with schema interceptors
-         schema-opts (-> (select-keys opts [:coerce? :on-trace :validate])
-                        (assoc :state->names state->names)
-                        (cond->
-                          transform-maps (assoc :input-transforms  (:input transform-maps)
-                                                :output-transforms (:output transform-maps))))
-         schema-pre  (schema/make-pre-interceptor state->cell schema-opts)
-         schema-post (schema/make-post-interceptor state->cell state->edge-targets state->names schema-opts)
-         pre  (if-let [custom-pre (:pre opts)]
-                (fn [fsm-state resources]
-                  (-> (schema-pre fsm-state resources)
-                      (custom-pre resources)))
-                schema-pre)
-         post (if-let [custom-post (:post opts)]
-                (fn [fsm-state resources]
-                  (-> (schema-post fsm-state resources)
-                      (custom-post resources)))
-                schema-post)
-         ;; Merge custom on-end / on-error handlers
-         spec {:fsm  (merge fsm-states
-                            (when-let [on-error (:on-error opts)]
-                              {::fsm/error {:handler on-error}})
-                            (when-let [on-end (:on-end opts)]
-                              {::fsm/end {:handler on-end}}))
-               :opts {:pre  pre
-                      :post post}}
-         ;; Static analysis: catch structural issues Maestro can detect
-         analysis (fsm/analyze spec)]
-     (when (seq (:no-path-to-end analysis))
-       (let [names (mapv #(get state->names % %) (:no-path-to-end analysis))]
-         (throw (ex-info (str "States with no path to end: " names)
-                         {:no-path-to-end names :analysis analysis}))))
-     (fsm/compile spec)))))
+   (compiler/compile-workflow raw-workflow opts (compiler-deps))))
