@@ -2,26 +2,10 @@
   "Hierarchical composition: wrapping workflows as cells for nesting."
   (:require [mycelium.cell :as cell]
             [mycelium.schema :as schema]
+            [mycelium.schema-utils :as schema-utils]
             [mycelium.workflow :as wf]
             [maestro.core :as fsm]
             [promesa.core :as p]))
-
-(defn- get-map-entries
-  "Extracts top-level entries from a Malli :map schema.
-   Handles both normalized [:map [:k v] ...] and lite syntax {:k v}.
-   Returns a vector of [key type] pairs, or nil if not a map schema."
-  [schema]
-  (cond
-    ;; Standard Malli vector syntax: [:map [:k1 v1] [:k2 v2] ...]
-    (and (vector? schema) (= :map (first schema)))
-    (vec (keep (fn [entry]
-                 (when (vector? entry)
-                   [(first entry) (second entry)]))
-               (rest schema)))
-
-    ;; Lite map syntax: {:k1 v1 :k2 v2}
-    (map? schema)
-    (vec (map (fn [[k v]] [k v]) schema))))
 
 (defn- output-entries-for-edge
   "Extracts [key type] entries from a cell's output schema for edges routing to :end."
@@ -30,8 +14,8 @@
     ;; Unconditional edge to :end
     (= :end edge-def)
     (cond
-      (vector? output) (get-map-entries output)
-      (map? output)    (mapcat (fn [[_ s]] (or (get-map-entries s) [])) output))
+      (vector? output) (schema-utils/get-map-entries output)
+      (map? output)    (mapcat (fn [[_ s]] (or (schema-utils/get-map-entries s) [])) output))
 
     ;; Map edges — collect entries from transitions routing to :end
     (map? edge-def)
@@ -40,9 +24,9 @@
                                 edge-def)]
       (when (seq end-transitions)
         (cond
-          (vector? output) (get-map-entries output)
+          (vector? output) (schema-utils/get-map-entries output)
           (map? output)    (mapcat (fn [t]
-                                     (or (some-> (get output t) get-map-entries) []))
+                                     (or (some-> (get output t) schema-utils/get-map-entries) []))
                                    end-transitions))))))
 
 (defn- collect-end-reaching-output-entries

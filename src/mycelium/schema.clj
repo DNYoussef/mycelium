@@ -7,6 +7,7 @@
             [malli.core :as m]
             [malli.error :as me]
             [malli.transform :as mt]
+            [mycelium.schema-utils :as schema-utils]
             [maestro.core :as fsm]))
 
 ;; ===== Lite schema normalization =====
@@ -100,13 +101,6 @@
             extra   (set/difference actual expected)]
         {:missing missing
          :extra   extra}))))
-
-(defn- strip-mycelium-keys
-  "Removes :mycelium/* keys from a data map to reduce error payload noise."
-  [data]
-  (into {} (remove (fn [[k _]] (and (keyword? k)
-                                     (= "mycelium" (namespace k)))))
-        data))
 
 (defn- build-failed-keys
   "Builds a map of {key {:value v, :type type-name, :message msg}} from
@@ -207,7 +201,7 @@
                 :phase   :output
                 :message msg
                 :errors  msg
-                :data    (strip-mycelium-keys data)}))))
+                :data    (schema-utils/strip-mycelium-keys data)}))))
 
        ;; Single schema (vector or keyword)
        :else

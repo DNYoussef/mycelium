@@ -9,6 +9,7 @@
             [mycelium.cell :as cell]
             [mycelium.fragment :as fragment]
             [mycelium.schema :as schema]
+            [mycelium.schema-utils :as schema-utils]
             [mycelium.validation :as v])
   (:import [java.nio.file LinkOption]))
 
@@ -183,16 +184,14 @@
              (throw (ex-info (str "Cell " cell-name " has no edges defined")
                              {:cell-name cell-name}))))
          ;; Inject join default dispatches for join nodes with map edges
-         (let [join-default-dispatches [[:failure (fn [d] (some? (:mycelium/join-error d)))]
-                                        [:done    (fn [d] (not (:mycelium/join-error d)))]]
-               join-dispatches (reduce (fn [acc [join-name _]]
+         (let [join-dispatches (reduce (fn [acc [join-name _]]
                                          (let [edge-def (get edges join-name)]
                                            (if (and (map? edge-def)
                                                     (not (get (or dispatches {}) join-name)))
                                              (let [edge-keys (set (keys edge-def))
                                                    filtered  (filterv (fn [[label _]]
                                                                         (contains? edge-keys label))
-                                                                      join-default-dispatches)]
+                                                                      schema-utils/join-default-dispatches)]
                                                (if (seq filtered)
                                                  (assoc acc join-name filtered)
                                                  acc))

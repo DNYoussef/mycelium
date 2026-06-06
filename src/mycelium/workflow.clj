@@ -5,6 +5,7 @@
             [mycelium.cell :as cell]
             [mycelium.resilience :as resilience]
             [mycelium.schema :as schema]
+            [mycelium.schema-utils :as schema-utils]
             [mycelium.validation :as v]
             [maestro.core :as fsm]))
 
@@ -84,23 +85,6 @@
 
 ;; ===== Schema key utilities =====
 
-(defn- get-map-keys
-  "Extracts top-level keys from a Malli schema. Returns nil if not a map schema.
-   Handles both normalized [:map [:k v] ...] and lite syntax {:k v}.
-   Skips Malli property maps (e.g. {:closed true} in [:map {:closed true} [:x :int]])."
-  [schema]
-  (cond
-    ;; Standard Malli vector syntax: [:map [:k1 v1] [:k2 v2] ...]
-    (and (vector? schema) (= :map (first schema)))
-    (set (keep (fn [entry]
-                 (when (vector? entry)
-                   (first entry)))
-               (rest schema)))
-
-    ;; Lite map syntax: {:k1 v1 :k2 v2}
-    (map? schema)
-    (set (keys schema))))
-
 (defn- get-output-keys-for-transition
   "Gets output keys for a specific transition of a cell.
    For vector output schema, returns all keys for any transition.
@@ -112,15 +96,15 @@
         output (get-in cell [:schema :output])]
     (cond
       (nil? output)    nil
-      (vector? output) (get-map-keys output)
+      (vector? output) (schema-utils/get-map-keys output)
       (map? output)    (if-let [schema (get output transition)]
-                         (get-map-keys schema)
+                         (schema-utils/get-map-keys schema)
                          ;; Transition not found — fall back to union of all output keys.
                          ;; This handles composed cells where the parent workflow's edge labels
                          ;; (:approve, :review) don't match the composed cell's transitions
                          ;; (:success, :failure) — the dispatch predicates handle the mapping.
                          (reduce (fn [acc [_ schema]]
-                                   (into acc (get-map-keys schema)))
+                                   (into acc (schema-utils/get-map-keys schema)))
                                  #{}
                                  output)))))
 
@@ -132,9 +116,9 @@
         output (get-in cell [:schema :output])]
     (cond
       (nil? output)    nil
-      (vector? output) (get-map-keys output)
+      (vector? output) (schema-utils/get-map-keys output)
       (map? output)    (reduce (fn [acc [_ schema]]
-                                 (into acc (get-map-keys schema)))
+                                 (into acc (schema-utils/get-map-keys schema)))
                                #{}
                                output))))
 
@@ -145,9 +129,9 @@
         output (get-in cell [:schema :output])]
     (cond
       (nil? output)    #{}
-      (vector? output) (or (get-map-keys output) #{})
+      (vector? output) (or (schema-utils/get-map-keys output) #{})
       (map? output)    (reduce (fn [acc [_ schema]]
-                                 (into acc (or (get-map-keys schema) #{})))
+                                 (into acc (or (schema-utils/get-map-keys schema) #{})))
                                #{}
                                output))))
 
@@ -327,18 +311,6 @@
                             (apply merge data (map :result successes))))]
         (assoc merged-data :mycelium/join-traces join-traces)))))
 
-(defn- get-map-entries
-  "Extracts top-level entries from a Malli :map schema as a map of {key -> type-schema}.
-   Returns {} if not a :map schema."
-  [schema]
-  (if (and (vector? schema) (= :map (first schema)))
-    (into {}
-          (keep (fn [entry]
-                  (when (and (vector? entry) (>= (count entry) 2))
-                    [(first entry) (second entry)])))
-          (rest schema))
-    {}))
-
 (defn- build-join-input-schema
   "Builds a synthesized input schema for a join node.
    Union of all member cells' input keys with their actual types preserved.
@@ -350,7 +322,7 @@
         all-entries (reduce (fn [acc member]
                               (let [cell (cell/get-cell! (get cells-map member))
                                     schema (get-in cell [:schema :input])
-                                    entries (get-map-entries schema)]
+                                    entries (into {} (or (schema-utils/get-map-entries schema) []))]
                                 ;; merge — first type wins for duplicate keys
                                 (merge entries acc)))
                             {}
@@ -457,13 +429,13 @@
   "Extracts output keys from a transform spec's :schema :output, if present."
   [transform-spec]
   (when-let [schema (get-in transform-spec [:schema :output])]
-    (get-map-keys schema)))
+    (schema-utils/get-map-keys schema)))
 
 (defn- get-transform-input-keys
   "Extracts input keys from a transform spec's :schema :input, if present."
   [transform-spec]
   (when-let [schema (get-in transform-spec [:schema :input])]
-    (get-map-keys schema)))
+    (schema-utils/get-map-keys schema)))
 
 (defn- validate-schema-chain!
   "Walks all paths from :start, accumulating output keys.
@@ -478,7 +450,7 @@
    (let [get-input-keys  (fn [cell-id]
                            (let [cell   (cell/get-cell! cell-id)
                                  schema (get-in cell [:schema :input])]
-                             (get-map-keys schema)))
+                             (schema-utils/get-map-keys schema)))
          errors (atom [])
          seen-states (atom #{})
          visit  (fn visit [cell-name available-keys visited]
@@ -583,12 +555,6 @@
                             @errors)))]
          (throw (ex-info msg {:errors @errors})))))))
 
-(def ^:private join-default-dispatches
-  "Default dispatch predicates for join nodes.
-   :failure if :mycelium/join-error is present, :done otherwise."
-  [[:failure (fn [d] (some? (:mycelium/join-error d)))]
-   [:done    (fn [d] (not (:mycelium/join-error d)))]])
-
 (defn- compute-join-dispatches
   "Computes effective dispatches for join nodes, filtering join-default-dispatches
    to only include labels that match existing edge keys. Also appends a :default
@@ -602,7 +568,7 @@
                 (let [edge-keys (set (keys edge-def))
                       filtered  (filterv (fn [[label _]]
                                            (contains? edge-keys label))
-                                         join-default-dispatches)
+                                         schema-utils/join-default-dispatches)
                       ;; Append :default catch-all if edge map has :default target
                       with-default (if (contains? edge-def :default)
                                      (conj (vec filtered) [:default (constantly true)])
@@ -1106,14 +1072,6 @@
   "Mycelium keys that survive key propagation (stripped from input, re-attached after merge)."
   #{:mycelium/warnings})
 
-(defn- strip-mycelium-keys
-  "Removes :mycelium/* keys from a data map for key propagation.
-   Preserves keys listed in `preserved-mycelium-keys`."
-  [data]
-  (into {} (remove (fn [[k _]] (and (keyword? k)
-                                     (= "mycelium" (namespace k))
-                                     (not (contains? preserved-mycelium-keys k))))) data))
-
 (defn- wrap-handler-with-propagation
   "Wraps a cell handler so that input keys automatically propagate to output.
    Output = (merge (strip-mycelium-keys input) (handler resources input)).
@@ -1123,11 +1081,11 @@
   (fn
     ([resources data]
      (let [result (handler resources data)]
-       (merge (strip-mycelium-keys data) result)))
+       (merge (schema-utils/strip-mycelium-keys data preserved-mycelium-keys) result)))
     ([resources data callback error-callback]
      (handler resources data
               (fn [result]
-                (callback (merge (strip-mycelium-keys data) result)))
+                (callback (merge (schema-utils/strip-mycelium-keys data preserved-mycelium-keys) result)))
               error-callback))))
 
 (defn- wrap-handler-with-params
@@ -1252,7 +1210,7 @@
                                           :handler  handler
                                           :schema   {:input  in-schema
                                                      :output :map}
-                                          :default-dispatches join-default-dispatches}])))
+                                          :default-dispatches schema-utils/join-default-dispatches}])))
                                joins-map)
          state->cell (merge state->cell join-cell-specs)
          ;; Pre-compile all Malli schemas so interceptors use compiled objects

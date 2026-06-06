@@ -7,6 +7,7 @@
             [malli.provider :as mp]
             [mycelium.cell :as cell]
             [mycelium.schema :as schema]
+            [mycelium.schema-utils :as schema-utils]
             [mycelium.workflow :as wf]
             [maestro.core :as fsm]))
 
@@ -234,15 +235,13 @@
                                     (or dispatches {})
                                     edges)
         ;; Add join default dispatches (filtered to edge keys)
-        join-default-dispatches [[:failure (fn [d] (some? (:mycelium/join-error d)))]
-                                 [:done    (fn [d] (not (:mycelium/join-error d)))]]
         effective-dispatches (reduce (fn [acc [join-name _]]
                                       (let [edge-def (get edges join-name)]
                                         (if (and (map? edge-def) (not (get acc join-name)))
                                           (let [edge-keys (set (keys edge-def))
                                                 filtered (filterv (fn [[label _]]
                                                                     (contains? edge-keys label))
-                                                                  join-default-dispatches)]
+                                                                  schema-utils/join-default-dispatches)]
                                             (if (seq filtered)
                                               (assoc acc join-name filtered)
                                               acc))
@@ -281,22 +280,6 @@
      :no-path-to-end (set (map resolve-name (:no-path-to-end analysis)))
      :cycles         (mapv (fn [cycle] (mapv resolve-name cycle)) (:cycles analysis))}))
 
-(defn- get-map-keys
-  "Extracts top-level key names from a Malli schema. Returns #{} if not a map schema.
-   Handles both [:map [:k v] ...] and lite syntax {:k v}."
-  [schema]
-  (cond
-    (and (vector? schema) (= :map (first schema)))
-    (set (keep (fn [entry]
-                 (when (vector? entry)
-                   (first entry)))
-               (rest schema)))
-
-    (map? schema)
-    (set (keys schema))
-
-    :else #{}))
-
 (defn- cell-output-keys
   "Returns the union of all output keys for a cell across all transitions."
   [cell-id]
@@ -304,8 +287,11 @@
         output (when cell (get-in cell [:schema :output]))]
     (cond
       (nil? output)    #{}
-      (vector? output) (get-map-keys output)
-      (map? output)    (reduce (fn [acc [_ s]] (set/union acc (get-map-keys s))) #{} output)
+      (vector? output) (or (schema-utils/get-map-keys output) #{})
+      (map? output)    (reduce (fn [acc [_ s]]
+                                  (set/union acc (or (schema-utils/get-map-keys s) #{})))
+                                #{}
+                                output)
       :else            #{})))
 
 (defn- cell-input-keys
@@ -313,7 +299,7 @@
   [cell-id]
   (let [cell (cell/get-cell cell-id)]
     (when cell
-      (get-map-keys (get-in cell [:schema :input])))))
+      (schema-utils/get-map-keys (get-in cell [:schema :input])))))
 
 (defn- join-output-keys
   "Returns the union of output keys from all member cells of a join."
@@ -483,11 +469,6 @@
 
 ;; ===== Schema inference from test runs =====
 
-(defn- strip-mycelium-keys
-  "Removes :mycelium/* keys from a data map for schema inference."
-  [data]
-  (into {} (remove (fn [[k _]] (and (keyword? k) (= "mycelium" (namespace k))))) data))
-
 (defn infer-schemas
   "Infers input/output schemas for each cell by running a workflow with test inputs.
    Runs the workflow in :validate :off mode, captures cell inputs and outputs
@@ -509,12 +490,12 @@
                        (let [state-id (:current-state-id fsm-state)]
                          (when-not (contains? #{::fsm/end ::fsm/error ::fsm/halt} state-id)
                            (swap! input-capture assoc state-id
-                                  (strip-mycelium-keys (:data fsm-state))))
+                                  (schema-utils/strip-mycelium-keys (:data fsm-state))))
                          fsm-state))
             on-trace (fn [{:keys [cell] :as _entry}]
                        (let [input-data  (get @input-capture
                                              (wf/resolve-state-id cell))
-                             output-data (strip-mycelium-keys (:data _entry))]
+                             output-data (schema-utils/strip-mycelium-keys (:data _entry))]
                          (swap! cell-data update cell
                                 (fn [m]
                                   (-> (or m {:inputs [] :outputs []})
